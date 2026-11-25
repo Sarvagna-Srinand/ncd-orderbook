@@ -43,9 +43,11 @@ func main() {
 		log.Error("bad REDIS_URL", "err", err.Error()) // never log the URL itself: it can hold a password
 		os.Exit(1)
 	}
-	opts.PoolSize, _ = strconv.Atoi(env("REDIS_POOL_SIZE", "64"))
+	opts.PoolSize, _ = strconv.Atoi(env("REDIS_POOL_SIZE", "128"))
 	pool := resp.NewPool(opts)
-	st := store.New(pool)
+	opts.PoolSize, _ = strconv.Atoi(env("REDIS_AUX_POOL_SIZE", "32"))
+	aux := resp.NewPool(opts)
+	st := store.New(pool, aux)
 
 	hostname, _ := os.Hostname()
 	srv := &api.Server{
@@ -86,4 +88,5 @@ func main() {
 	defer scancel()
 	httpSrv.Shutdown(sctx)
 	pool.Close()
+	aux.Close()
 }

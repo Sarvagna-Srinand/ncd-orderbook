@@ -93,12 +93,12 @@ func newEnvURL(t *testing.T, rurl string) *env {
 		t.Fatal(err)
 	}
 	opts.DialTimeout, opts.IOTimeout = time.Second, 2*time.Second
-	pool := resp.NewPool(opts)
-	srv := &Server{Store: store.New(pool), Pool: pool, AdminKey: adminKey, Instance: "test",
+	pool, aux := resp.NewPool(opts), resp.NewPool(opts)
+	srv := &Server{Store: store.New(pool, aux), Pool: pool, AdminKey: adminKey, Instance: "test",
 		Signer: auth.NewSigner("test-secret-0123456789", time.Hour),
 		Log:    slog.New(slog.NewJSONHandler(logBuf, nil))}
 	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(func() { ts.Close(); pool.Close() })
+	t.Cleanup(func() { ts.Close(); pool.Close(); aux.Close() })
 	tr := &http.Transport{MaxIdleConns: 2000, MaxIdleConnsPerHost: 2000}
 	return &env{t: t, url: ts.URL, pool: pool, hc: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
 }

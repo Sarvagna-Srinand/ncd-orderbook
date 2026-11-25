@@ -132,6 +132,7 @@ type tally struct {
 	declined    map[string]int64 // HTTP 409 by reason
 	other       map[int]int64    // any other status
 	transport   int64
+	firstErr    string
 	withdrawals int64
 	units       int64 // units in accepted applications, net of withdrawals
 	series      map[string]int64
@@ -160,6 +161,9 @@ func (t *tally) add(r resp, lines []line) {
 	switch {
 	case r.err != nil:
 		t.transport++
+		if t.firstErr == "" {
+			t.firstErr = r.err.Error()
+		}
 	case r.status == 201:
 		t.created++
 		t.units += total(lines)
@@ -233,6 +237,9 @@ func (t *tally) print(title string, wall time.Duration) {
 	}
 	fmt.Printf("  5xx                       %7d\n", t.serverErrors())
 	fmt.Printf("  transport errors          %7d\n", t.transport)
+	if t.firstErr != "" {
+		fmt.Printf("    first: %s\n", t.firstErr)
+	}
 	fmt.Printf("  withdrawals (200)         %7d\n", t.withdrawals)
 }
 

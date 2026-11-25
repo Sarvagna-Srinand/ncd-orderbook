@@ -60,11 +60,15 @@ var (
 const IdempotencyTTLAfterClose = 7 * 24 * time.Hour
 
 type Store struct {
-	rdb    *resp.Pool
-	issues sync.Map // issue id -> *IssueConfig (immutable once created)
+	rdb    *resp.Pool // scripts: every state change
+	aux    *resp.Pool // reads, readiness and metrics
+	issues sync.Map   // issue id -> *IssueConfig (immutable once created)
 }
 
-func New(rdb *resp.Pool) *Store { return &Store{rdb: rdb} }
+// New takes two pools on purpose. During a stampede thousands of applications
+// queue for the script pool; issue polls, /readyz and /metrics use their own
+// connections so they are answered promptly instead of waiting in that queue.
+func New(rdb, aux *resp.Pool) *Store { return &Store{rdb: rdb, aux: aux} }
 
 // eval runs a script by SHA and falls back to sending the source when Redis
 // does not have it cached (first use, or after a Redis restart).
@@ -101,7 +105,7 @@ func (s *Store) eval(ctx context.Context, sc script, keys []string, args ...any)
 }
 
 func (s *Store) do(ctx context.Context, args ...any) (any, error) {
-	v, err := s.rdb.Do(ctx, args...)
+	v, err := s.aux.Do(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
@@ -347,7 +351,7 @@ func (s *Store) RecentIssues(ctx context.Context, limit int) ([]*IssueState, err
 	for i, id := range ids {
 		cmds[i] = []any{"HGETALL", issueKey(id.(string))}
 	}
-	replies, err := s.rdb.Pipeline(ctx, cmds)
+	replies, err := s.aux.Pipeline(ctx, cmds)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
@@ -574,7 +578,7 @@ func (s *Store) Audit(ctx context.Context, issueID string) (*Audit, error) {
 			prevSeq = seq
 			cmds = append(cmds, []any{"HMGET", appKey(arr[i].(string)), "status", "category", "lines", "seq"})
 		}
-		replies, err := s.rdb.Pipeline(ctx, cmds)
+		replies, err := s.aux.Pipeline(ctx, cmds)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
@@ -621,6 +625,6 @@ func (s *Store) Audit(ctx context.Context, issueID string) (*Audit, error) {
 // Ready proves the datastore can take a write right now: it is reachable, not
 // loading, not a read-only replica, and not refusing writes.
 func (s *Store) Ready(ctx context.Context) error {
-	_, err := s.rdb.Do(ctx, "SET", "readyz:probe", strconv.FormatInt(time.Now().UnixMilli(), 10), "EX", 60)
+	_, err := s.aux.Do(ctx, "SET", "readyz:probe", strconv.FormatInt(time.Now().UnixMilli(), 10), "EX", 60)
 	return err
 }
