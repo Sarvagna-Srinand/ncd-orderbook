@@ -11,4 +11,10 @@ if status == 'open' then
   redis.call('HSET', KEYS[1], 'status', 'closed', 'closed_at', now)
   redis.call('EXPIRE', KEYS[2], ARGV[1])
 end
-return {'ok'}
+-- Return the snapshot from the same atomic step, so the close response shows
+-- exactly the state at the moment of closing.
+local out = {'ok'}
+for _, x in ipairs(redis.call('HGETALL', KEYS[1])) do
+  out[#out + 1] = x
+end
+return out

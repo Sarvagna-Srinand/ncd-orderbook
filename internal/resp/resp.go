@@ -209,12 +209,19 @@ func (p *Pool) Pipeline(ctx context.Context, cmds [][]any) ([]any, error) {
 			return out, nil
 		}
 		// A connection that failed mid-conversation is never reused: its stream
-		// may hold half a reply. If one pooled connection is dead (Redis
-		// restarted), the others almost certainly are too, so drop them all and
-		// make the single retry on a freshly dialled connection.
+		// may hold half a reply.
 		c.c.Close()
-		p.Close()
 		lastErr = err
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			// Redis is slow, not gone. The command may still be running, so
+			// sending it again would only add load.
+			break
+		}
+		// The connection was dead (Redis restarted). The other pooled ones
+		// almost certainly are too: drop them all and retry once on a freshly
+		// dialled connection.
+		p.Close()
 	}
 	return nil, lastErr
 }

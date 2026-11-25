@@ -207,6 +207,13 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusNotFound, "not_found", "not found")
 		return
 	}
+	if r.Context().Err() != nil {
+		// The caller hung up while the request was queued. Nobody received a
+		// response, so this is not recorded as a server error (499 = client closed).
+		info(r).set("outcome", "client_gone")
+		w.WriteHeader(499)
+		return
+	}
 	info(r).set("error", "datastore_unavailable")
 	s.Log.Error("datastore error", "request_id", info(r).id, "err", err.Error())
 	w.Header().Set("Retry-After", "1")

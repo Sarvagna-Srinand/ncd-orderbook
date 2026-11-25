@@ -9,6 +9,7 @@
 -- KEYS[1] client master hash      KEYS[4] per-PAN open amount hash (this issue)
 -- KEYS[2] issue hash              KEYS[5] new application hash
 -- KEYS[3] idempotency hash        KEYS[6] applications index (zset by sequence)
+-- KEYS[7] one-shot marker for this request, so a re-sent script counts a decline once
 -- ARGV[1] client_code  ARGV[2] idempotency key  ARGV[3] body hash
 -- ARGV[4] application id proposed by this request
 -- ARGV[5] lines as "S1:20,S2:30" (request order)
@@ -22,22 +23,34 @@ local pan_ref, masked, cat = client[1], client[2], client[3]
 
 -- 1. Idempotency comes first, so a retry of an accepted request still gets its
 --    original answer after the category sold out or the issue closed.
+-- Decline and replay counters must match what callers saw. If the reply to
+-- this script is lost and the service sends it again, the second run must not
+-- count again: the marker (keyed by this request's application id) says so.
+local function count(field)
+  if redis.call('SET', KEYS[7], '1', 'NX', 'EX', 300) then
+    redis.call('HINCRBY', KEYS[2], field, 1)
+  end
+end
+
+-- The idempotency record holds everything needed to rebuild the original
+-- response: body_hash|application_id|seq|created_at|total_units|amount|lines
 local idem_field = ARGV[1] .. '|' .. ARGV[2]
 local prev = redis.call('HGET', KEYS[3], idem_field)
 if prev then
   local sep = string.find(prev, '|', 1, true)
   local prev_hash = string.sub(prev, 1, sep - 1)
-  local prev_app = string.sub(prev, sep + 1)
+  local sep2 = string.find(prev, '|', sep + 1, true)
+  local prev_app = string.sub(prev, sep + 1, sep2 - 1)
   if prev_hash ~= ARGV[3] then
-    redis.call('HINCRBY', KEYS[2], 'm:dec:idempotency_conflict', 1)
+    count('m:dec:idempotency_conflict')
     return {'declined', 'idempotency_conflict', '', cat}
   end
   if prev_app == ARGV[4] then
     -- Our own earlier attempt committed but its reply was lost on the wire.
-    return {'accepted_retry', prev_app}
+    return {'accepted_retry', prev, masked, cat}
   end
-  redis.call('HINCRBY', KEYS[2], 'm:dec:idempotent_replay', 1)
-  return {'replay', prev_app}
+  count('m:dec:idempotent_replay')
+  return {'replay', prev, masked, cat}
 end
 
 -- 2. Read everything the decision needs in one go.
@@ -61,7 +74,7 @@ for i = 1, n do
 end
 
 local function decline(reason, detail)
-  redis.call('HINCRBY', KEYS[2], 'm:dec:' .. reason, 1)
+  count('m:dec:' .. reason)
   return {'declined', reason, detail or '', cat}
 end
 
@@ -111,7 +124,7 @@ redis.call('HSET', KEYS[5],
   'client', ARGV[1], 'pan_masked', masked, 'category', cat, 'lines', ARGV[5],
   'total_units', ARGV[6], 'amount', ARGV[7], 'seq', seq, 'status', 'accepted',
   'created_at', now)
-redis.call('HSET', KEYS[3], idem_field, ARGV[3] .. '|' .. ARGV[4])
+redis.call('HSET', KEYS[3], idem_field, table.concat({ARGV[3], ARGV[4], seq, now, ARGV[6], ARGV[7], ARGV[5]}, '|'))
 redis.call('ZADD', KEYS[6], seq, ARGV[4])
 redis.call('HINCRBY', KEYS[2], 'm:acc:' .. cat, 1)
 return {'accepted', tostring(seq), now, masked, cat}

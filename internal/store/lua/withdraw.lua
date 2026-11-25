@@ -11,14 +11,14 @@ end
 local function body(withdrawn_at)
   return {'ok', a[3], a[4], a[5], a[6], tostring(a[8]), a[9], a[10], withdrawn_at}
 end
-if a[2] ~= 'accepted' then
-  if a[7] == ARGV[2] then
-    return body(a[11]) -- our own earlier attempt already did it
-  end
-  return {'declined', 'already_withdrawn'}
+if a[2] ~= 'accepted' and a[7] == ARGV[2] then
+  return body(a[11]) -- the same request again (its first reply was lost): same answer
 end
 if redis.call('HGET', KEYS[2], 'status') ~= 'open' then
   return {'declined', 'issue_closed'}
+end
+if a[2] ~= 'accepted' then
+  return {'declined', 'already_withdrawn'}
 end
 local pan_ref = redis.call('HGET', KEYS[4], 'pan_ref')
 if not pan_ref then

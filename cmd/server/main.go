@@ -64,10 +64,14 @@ func main() {
 		os.Exit(1)
 	}
 	opts.PoolSize, _ = strconv.Atoi(env("REDIS_POOL_SIZE", "128"))
+	opts.IOTimeout = 30 * time.Second // scripts wait out a slow fsync rather than fail
 	pool := resp.NewPool(opts)
 	opts.PoolSize, _ = strconv.Atoi(env("REDIS_AUX_POOL_SIZE", "32"))
+	opts.IOTimeout = 5 * time.Second
 	aux := resp.NewPool(opts)
-	st := store.New(pool, aux)
+	// PAN_HASH_KEY keys the PAN hash. It defaults to a key derived from
+	// JWT_SECRET; either way it must stay the same for as long as issues are open.
+	st := store.New(pool, aux, []byte(env("PAN_HASH_KEY", "pan:"+jwtSecret)))
 
 	hostname, _ := os.Hostname()
 	srv := &api.Server{

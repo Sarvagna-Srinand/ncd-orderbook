@@ -329,7 +329,13 @@ func (s *Server) withdraw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ri.set("application_id", appID)
-	app, reason, err := s.Store.Withdraw(r.Context(), appID, clientCode(r), randHex(8))
+	// An optional Idempotency-Key makes a caller's own retry of a withdrawal
+	// return the same success instead of already_withdrawn.
+	nonce := "r:" + randHex(8)
+	if k := r.Header.Get("Idempotency-Key"); idemKeyRe.MatchString(k) {
+		nonce = "k:" + k
+	}
+	app, reason, err := s.Store.Withdraw(r.Context(), appID, clientCode(r), nonce)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			ri.set("outcome", "withdraw_not_found")

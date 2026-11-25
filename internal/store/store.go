@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	_ "embed"
@@ -61,14 +62,17 @@ const IdempotencyTTLAfterClose = 7 * 24 * time.Hour
 
 type Store struct {
 	rdb    *resp.Pool // scripts: every state change
-	aux    *resp.Pool // reads, readiness and metrics
+	aux    *resp.Pool // reads, readiness, metrics and close
+	panKey []byte     // keys the PAN hash
 	issues sync.Map   // issue id -> *IssueConfig (immutable once created)
 }
 
 // New takes two pools on purpose. During a stampede thousands of applications
 // queue for the script pool; issue polls, /readyz and /metrics use their own
 // connections so they are answered promptly instead of waiting in that queue.
-func New(rdb, aux *resp.Pool) *Store { return &Store{rdb: rdb, aux: aux} }
+func New(rdb, aux *resp.Pool, panHashKey []byte) *Store {
+	return &Store{rdb: rdb, aux: aux, panKey: panHashKey}
+}
 
 // eval runs a script by SHA and falls back to sending the source when Redis
 // does not have it cached (first use, or after a Redis restart).
@@ -127,10 +131,13 @@ const issuesIndex = "issues"
 
 // ---------- clients ----------
 
-// PanRef is what stands in for the PAN everywhere outside the client master.
-func PanRef(pan string) string {
-	h := sha256.Sum256([]byte(pan))
-	return hex.EncodeToString(h[:16])
+// panRef stands in for the PAN everywhere: HMAC-SHA256 under a server-side key.
+// Two client codes with the same PAN get the same reference, which is all the
+// per-PAN limit needs. The PAN itself is never written to Redis.
+func (s *Store) panRef(pan string) string {
+	m := hmac.New(sha256.New, s.panKey)
+	m.Write([]byte(pan))
+	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
 // MaskPAN turns ABCDE1234F into ABCXXXX34F.
@@ -150,7 +157,7 @@ type Client struct {
 // CreateClient returns created=false when the identical client already existed.
 func (s *Store) CreateClient(ctx context.Context, code, pan, category string) (c Client, created bool, err error) {
 	c = Client{ClientCode: code, PanMasked: MaskPAN(pan), Category: category}
-	r, err := s.eval(ctx, createClientScript, []string{clientKey(code)}, pan, PanRef(pan), c.PanMasked, category)
+	r, err := s.eval(ctx, createClientScript, []string{clientKey(code)}, s.panRef(pan), c.PanMasked, category)
 	if err != nil {
 		return c, false, err
 	}
@@ -249,10 +256,19 @@ func (s *Store) CreateIssue(ctx context.Context, cfg IssueConfig) (*IssueState, 
 	for _, se := range cfg.Series {
 		args = append(args, "s:"+se.Code+":cap", se.CapUnits, "s:"+se.Code+":acc", 0)
 	}
-	if _, err := s.eval(ctx, createIssueScript, []string{issueKey(cfg.ID), issuesIndex}, args...); err != nil {
+	r, err := s.eval(ctx, createIssueScript, []string{issueKey(cfg.ID), issuesIndex}, args...)
+	if err != nil {
 		return nil, err
 	}
-	return s.GetIssue(ctx, cfg.ID)
+	return stateFromHash(cfg.ID, pairs(r[1:]))
+}
+
+func pairs(flat []string) map[string]string {
+	m := make(map[string]string, len(flat)/2)
+	for i := 0; i+1 < len(flat); i += 2 {
+		m[flat[i]] = flat[i+1]
+	}
+	return m
 }
 
 func toMap(v any) map[string]string {
@@ -378,7 +394,7 @@ func (s *Store) CloseIssue(ctx context.Context, id string) (*IssueState, error) 
 	if r[0] != "ok" {
 		return nil, ErrNotFound
 	}
-	return s.GetIssue(ctx, id)
+	return stateFromHash(id, pairs(r[1:]))
 }
 
 // ---------- applications ----------
@@ -455,7 +471,7 @@ func (s *Store) Apply(ctx context.Context, issueID, clientCode, idemKeyHdr, appI
 	for _, l := range lines {
 		args = append(args, l.Series, l.Units)
 	}
-	keys := []string{clientKey(clientCode), issueKey(issueID), idemKey(issueID), panKey(issueID), appKey(appID), appsKey(issueID)}
+	keys := []string{clientKey(clientCode), issueKey(issueID), idemKey(issueID), panKey(issueID), appKey(appID), appsKey(issueID), "once:" + appID}
 	r, err := s.eval(ctx, applyScript, keys, args...)
 	if err != nil {
 		return nil, err
@@ -468,13 +484,17 @@ func (s *Store) Apply(ctx context.Context, issueID, clientCode, idemKeyHdr, appI
 			Status: "accepted", CreatedAt: FormatMicros(r[2]),
 		}}, nil
 	case "accepted_retry", "replay":
-		// The original response body is rebuilt from the immutable fields of the
-		// stored application, with the status it had when first answered.
-		app, err := s.GetApplication(ctx, r[1])
-		if err != nil {
-			return nil, err
+		// The original response is rebuilt from the idempotency record alone:
+		// body_hash|application_id|seq|created_at|total_units|amount|lines
+		f := strings.SplitN(r[1], "|", 7)
+		if len(f) != 7 {
+			return nil, fmt.Errorf("%w: corrupt idempotency record", ErrUnavailable)
 		}
-		app.Status, app.WithdrawnAt = "accepted", nil
+		app := &Application{
+			ApplicationID: f[1], IssueID: issueID, ClientCode: clientCode, PanMasked: r[2], Category: r[3],
+			Lines: decodeLines(f[6]), TotalUnits: atoi(f[4]), AmountPaise: atoi(f[5]), SequenceNo: atoi(f[2]),
+			Status: "accepted", CreatedAt: FormatMicros(f[3]),
+		}
 		kind := "replay"
 		if r[0] == "accepted_retry" {
 			kind = "accepted"
@@ -490,32 +510,6 @@ func (s *Store) Apply(ctx context.Context, issueID, clientCode, idemKeyHdr, appI
 		return &ApplyOutcome{Kind: r[0], Reason: strings.Join(r[1:], ",")}, nil
 	}
 	return nil, fmt.Errorf("%w: unexpected apply reply %q", ErrUnavailable, r[0])
-}
-
-func (s *Store) GetApplication(ctx context.Context, appID string) (*Application, error) {
-	issueID, ok := SplitAppID(appID)
-	if !ok {
-		return nil, ErrNotFound
-	}
-	v, err := s.do(ctx, "HGETALL", appKey(appID))
-	if err != nil {
-		return nil, err
-	}
-	m := toMap(v)
-	if len(m) == 0 {
-		return nil, ErrNotFound
-	}
-	app := &Application{
-		ApplicationID: appID, IssueID: issueID, ClientCode: m["client"], PanMasked: m["pan_masked"],
-		Category: m["category"], Lines: decodeLines(m["lines"]), TotalUnits: atoi(m["total_units"]),
-		AmountPaise: atoi(m["amount"]), SequenceNo: atoi(m["seq"]), Status: m["status"],
-		CreatedAt: FormatMicros(m["created_at"]),
-	}
-	if w := m["withdrawn_at"]; w != "" {
-		f := FormatMicros(w)
-		app.WithdrawnAt = &f
-	}
-	return app, nil
 }
 
 // Withdraw returns ErrNotFound for unknown or foreign applications, and a

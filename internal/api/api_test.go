@@ -50,13 +50,13 @@ func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 func TestMain(m *testing.M) {
 	redisURL = os.Getenv("REDIS_TEST_URL")
 	var cmd *exec.Cmd
+	var dir string
 	if redisURL == "" {
 		if bin, err := exec.LookPath("redis-server"); err == nil {
 			l, _ := net.Listen("tcp", "127.0.0.1:0")
 			port := l.Addr().(*net.TCPAddr).Port
 			l.Close()
-			dir, _ := os.MkdirTemp("", "ncd-redis")
-			defer os.RemoveAll(dir)
+			dir, _ = os.MkdirTemp("", "ncd-redis")
 			cmd = exec.Command(bin, "--port", fmt.Sprint(port), "--save", "", "--appendonly", "no", "--dir", dir, "--bind", "127.0.0.1")
 			if cmd.Start() == nil {
 				redisURL = fmt.Sprintf("redis://127.0.0.1:%d", port)
@@ -73,6 +73,10 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if cmd != nil && cmd.Process != nil {
 		cmd.Process.Kill()
+		cmd.Wait()
+	}
+	if dir != "" {
+		os.RemoveAll(dir)
 	}
 	os.Exit(code)
 }
@@ -86,15 +90,21 @@ type env struct {
 
 const adminKey = "test-admin-key"
 
-func newEnvURL(t *testing.T, rurl string) *env {
+func newEnvURL(t *testing.T, rurl string) *env { return newEnvURLs(t, rurl, rurl) }
+
+// newEnvURLs lets a test put the script pool and the aux pool on different addresses.
+func newEnvURLs(t *testing.T, scriptURL, auxURL string) *env {
 	t.Helper()
-	opts, err := resp.ParseURL(rurl)
-	if err != nil {
-		t.Fatal(err)
+	mk := func(u string) *resp.Pool {
+		opts, err := resp.ParseURL(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.DialTimeout, opts.IOTimeout = time.Second, 2*time.Second
+		return resp.NewPool(opts)
 	}
-	opts.DialTimeout, opts.IOTimeout = time.Second, 2*time.Second
-	pool, aux := resp.NewPool(opts), resp.NewPool(opts)
-	srv := &Server{Store: store.New(pool, aux), Pool: pool, AdminKey: adminKey, Instance: "test",
+	pool, aux := mk(scriptURL), mk(auxURL)
+	srv := &Server{Store: store.New(pool, aux, []byte("test-pan-hash-key")), Pool: pool, AdminKey: adminKey, Instance: "test",
 		Signer: auth.NewSigner("test-secret-0123456789", time.Hour),
 		Log:    slog.New(slog.NewJSONHandler(logBuf, nil))}
 	ts := httptest.NewServer(srv.Handler())
@@ -106,6 +116,9 @@ func newEnvURL(t *testing.T, rurl string) *env {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	if redisURL == "" {
+		if os.Getenv("CI") != "" || os.Getenv("REQUIRE_REDIS") != "" {
+			t.Fatal("no Redis available, and CI or REQUIRE_REDIS is set: refusing to skip")
+		}
 		t.Skip("no Redis available: set REDIS_TEST_URL or install redis-server")
 	}
 	return newEnvURL(t, redisURL)
@@ -263,7 +276,10 @@ func TestStampedeNeverOverAllots(t *testing.T) {
 
 	stop := make(chan struct{})
 	var polls atomic.Int64
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
 	go func() {
+		defer pollWG.Done()
 		for {
 			select {
 			case <-stop:
@@ -282,6 +298,7 @@ func TestStampedeNeverOverAllots(t *testing.T) {
 		res[i] = e.apply(iss, tokens[i], "k", line{"S2", units[i]})
 	})
 	close(stop)
+	pollWG.Wait()
 
 	var accepted int64
 	smallestDeclined := int64(1 << 62)
@@ -489,15 +506,17 @@ func TestCloseIsAHardLine(t *testing.T) {
 	res := make([]result, n)
 	var closeRes result
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		time.Sleep(15 * time.Millisecond)
-		closeRes = e.call("POST", "/issues/"+iss+"/close", adminHdr, nil)
-	}()
+	var answered atomic.Int64
 	parallel(n, func(i int) {
-		time.Sleep(time.Duration(i%40) * time.Millisecond)
+		time.Sleep(time.Duration(i%40) * time.Millisecond) // spread the burst over ~40ms
 		res[i] = e.apply(iss, tokens[i], "c", line{"S2", 10})
+		if answered.Add(1) == n/4 { // close while three quarters are still to come
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				closeRes = e.call("POST", "/issues/"+iss+"/close", adminHdr, nil)
+			}()
+		}
 	})
 	wg.Wait()
 	if closeRes.status != 200 || closeRes.body["status"] != "closed" {
@@ -521,7 +540,7 @@ func TestCloseIsAHardLine(t *testing.T) {
 		}
 	}
 	if accepted == 0 || closed == 0 {
-		t.Logf("close did not land mid-burst this run (accepted %d, closed %d)", accepted, closed)
+		t.Errorf("close did not land mid-burst, so this test proved nothing (accepted %d, closed %d)", accepted, closed)
 	}
 	cats, _, st := e.state(iss)
 	if st.num("last_sequence_no") != lastSeq || cats["IV"].accepted != int64(accepted)*10 {
@@ -662,6 +681,9 @@ func TestMetricsReconcileWithIssueState(t *testing.T) {
 		`ncd_datastore_up 1`,
 		`ncd_http_request_duration_seconds_bucket{route="POST /issues/{id}/applications",status="201"`,
 	} {
+		if !strings.HasSuffix(want, `"201"`) {
+			want += "\n" // whole line, so "} 2" cannot match "} 20"
+		}
 		if !strings.Contains(text, want) {
 			t.Errorf("metrics missing %q", want)
 		}
@@ -725,6 +747,120 @@ func TestRecoversWhenPooledConnectionsDie(t *testing.T) {
 	}
 	if r := e.call("GET", "/readyz", nil, nil); r.status != 200 {
 		t.Errorf("readyz after connections were killed: %d", r.status)
+	}
+}
+
+// lossyProxy forwards to Redis but, when armed, swallows one reply and cuts the
+// connection: the command ran, the service never heard back.
+func lossyProxy(t *testing.T, target string) (addr string, arm func()) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	var drop atomic.Int32
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", target)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go func() { io.Copy(up, c); up.Close() }()
+			go func() {
+				defer c.Close()
+				defer up.Close()
+				buf := make([]byte, 64<<10)
+				for {
+					n, err := up.Read(buf)
+					if err != nil {
+						return
+					}
+					if drop.CompareAndSwap(1, 0) {
+						return // reply lost
+					}
+					if _, err := c.Write(buf[:n]); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return l.Addr().String(), func() { drop.Store(1) }
+}
+
+// Every script must be safe to send twice: if Redis ran it but the reply was
+// lost, the automatic retry must give the same answer and count nothing twice.
+func TestLostRepliesNeverDoubleApply(t *testing.T) {
+	if redisURL == "" {
+		newEnv(t) // skips or fails, as configured
+	}
+	proxy, arm := lossyProxy(t, strings.TrimPrefix(redisURL, "redis://"))
+	e := newEnvURLs(t, "redis://"+proxy, redisURL)
+	iss := e.issue(20000, 15000, 20000, 25000)
+	_, tok := e.client("IV", "")
+	metric := func(name string) string {
+		res, err := e.hc.Get(e.url + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(res.Body)
+		for _, ln := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(ln, name) && strings.Contains(ln, iss) {
+				return ln[strings.LastIndexByte(ln, ' ')+1:]
+			}
+		}
+		return "missing"
+	}
+
+	arm()
+	a := e.apply(iss, tok, "lost", line{"S1", 600})
+	if a.status != 201 || a.num("sequence_no") != 1 {
+		t.Fatalf("apply with a lost reply: %d %v", a.status, a.body)
+	}
+	if cats, _, st := e.state(iss); cats["IV"].accepted != 600 || st.num("last_sequence_no") != 1 {
+		t.Fatalf("apply with a lost reply was applied twice or not at all: %+v", cats["IV"])
+	}
+	arm()
+	if r := e.apply(iss, tok, "lost", line{"S1", 600}); r.status != 200 || r.body["application_id"] != a.body["application_id"] {
+		t.Errorf("replay with a lost reply: %d %v", r.status, r.body)
+	}
+	arm()
+	if r := e.apply(iss, tok, "over", line{"S1", 500}); r.status != 409 || r.reason() != "pan_limit_exceeded" {
+		t.Errorf("decline with a lost reply: %d %v", r.status, r.body)
+	}
+	arm()
+	if w := e.withdraw(a.body["application_id"].(string), tok); w.status != 200 || w.body["status"] != "withdrawn" {
+		t.Errorf("withdraw with a lost reply: %d %v", w.status, w.body)
+	}
+	if cats, _, _ := e.state(iss); cats["IV"].accepted != 0 {
+		t.Errorf("withdraw with a lost reply left %d units accepted", cats["IV"].accepted)
+	}
+	for name, want := range map[string]string{
+		`ncd_applications_accepted_total{issue="` + iss + `",category="IV"`:               "1",
+		`ncd_applications_declined_total{issue="` + iss + `",reason="idempotent_replay"`:  "1",
+		`ncd_applications_declined_total{issue="` + iss + `",reason="pan_limit_exceeded"`: "1",
+		`ncd_withdrawals_total`: "1",
+	} {
+		if got := metric(name); got != want {
+			t.Errorf("%s = %s after lost replies, want %s", name, got, want)
+		}
+	}
+	// A caller's own retry of a withdrawal with an Idempotency-Key gets the same success.
+	b := e.apply(iss, tok, "wd-key", line{"S1", 10})
+	hdr := map[string]string{"Authorization": "Bearer " + tok, "Idempotency-Key": "wd-1"}
+	for i := 0; i < 2; i++ {
+		if w := e.call("POST", "/applications/"+b.body["application_id"].(string)+"/withdraw", hdr, nil); w.status != 200 {
+			t.Errorf("keyed withdraw attempt %d: %d %v", i+1, w.status, w.body)
+		}
+	}
+	if got := metric(`ncd_withdrawals_total`); got != "2" {
+		t.Errorf("withdrawals = %s, want 2", got)
 	}
 }
 
