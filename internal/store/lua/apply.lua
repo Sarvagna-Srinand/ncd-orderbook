@@ -71,7 +71,7 @@ if v[1] ~= 'open' then
 end
 
 local pan_field = cat .. '|' .. pan_ref
-local pan_limit = tonumber(v[4] or nil)
+local pan_limit = v[4] and tonumber(v[4])
 if pan_limit then
   local open_amount = tonumber(redis.call('HGET', KEYS[4], pan_field) or '0')
   if open_amount + amount > pan_limit then

@@ -1,0 +1,89 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"ncd-orderbook/internal/api"
+	"ncd-orderbook/internal/auth"
+	"ncd-orderbook/internal/resp"
+	"ncd-orderbook/internal/store"
+)
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	level := slog.LevelInfo
+	if env("LOG_LEVEL", "info") == "debug" {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+
+	adminKey, jwtSecret := os.Getenv("ADMIN_KEY"), os.Getenv("JWT_SECRET")
+	if adminKey == "" || len(jwtSecret) < 16 {
+		// Refuse to start with missing secrets rather than invent them: a secret
+		// made up at boot would differ per instance and die with every restart.
+		log.Error("ADMIN_KEY and JWT_SECRET (16+ characters) must be set")
+		os.Exit(1)
+	}
+	opts, err := resp.ParseURL(env("REDIS_URL", "redis://localhost:6379"))
+	if err != nil {
+		log.Error("bad REDIS_URL", "err", err.Error()) // never log the URL itself: it can hold a password
+		os.Exit(1)
+	}
+	opts.PoolSize, _ = strconv.Atoi(env("REDIS_POOL_SIZE", "64"))
+	pool := resp.NewPool(opts)
+	st := store.New(pool)
+
+	hostname, _ := os.Hostname()
+	srv := &api.Server{
+		Store: st, Pool: pool, AdminKey: adminKey, Log: log, Instance: env("INSTANCE_ID", hostname),
+		Signer: auth.NewSigner(jwtSecret, 24*time.Hour),
+	}
+	httpSrv := &http.Server{
+		Addr:              ":" + env("PORT", "8080"),
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+
+	// The server starts even if Redis is not up yet: /healthz says alive,
+	// /readyz says not ready, and requests fail closed with 503 until it is.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := st.Ready(ctx); err != nil {
+		log.Warn("datastore not reachable at startup; serving 503 until it is", "err", err.Error())
+	}
+	cancel()
+
+	go func() {
+		log.Info("listening", "addr", httpSrv.Addr, "instance", srv.Instance)
+		if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Error("server failed", "err", err.Error())
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	log.Info("shutting down")
+	sctx, scancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer scancel()
+	httpSrv.Shutdown(sctx)
+	pool.Close()
+}
