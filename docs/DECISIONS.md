@@ -1,75 +1,94 @@
 # Design decisions
 
-Each decision lists what was chosen, the alternatives, and why. Status: DRAFT, under review.
+Each entry: what was chosen, what else was considered, and why. Entries marked **(review)** were
+added or changed after two independent reviews of the design and then of the code.
 
-## D1. Language: Go, standard library only
-- One static binary, small image, goroutine-per-request handles 20k concurrent connections.
-- No third-party modules: net/http, crypto/hmac (JWT HS256), log/slog (JSON logs), hand-written
-  Prometheus text output and a small RESP (Redis protocol) client.
-- Alternative: Java/Spring Boot or Rust (what the company runs). Rejected for build weight and time.
+## D1. Go, standard library only
+One static binary and a goroutine per request handle 20,000 concurrent connections comfortably.
+No third-party modules: `net/http`, `crypto/hmac` (HS256 tokens), `log/slog` (JSON logs), a
+hand-written Prometheus text writer and a ~250-line Redis client. Nothing to download at build
+time, and every line can be explained. Considered: Java/Spring Boot or Rust (what the company
+runs); rejected for build weight within a one-day budget.
 
-## D2. Datastore: one Redis primary, AOF with appendfsync=always, maxmemory-policy=noeviction
-- Every state-changing operation is ONE Lua script. Redis runs scripts one at a time on a single
-  thread, so each script is a serializable transaction over all the keys it touches.
-- Alternative: PostgreSQL with `UPDATE ... SET accepted = accepted + n WHERE accepted + n <= quota`
-  or `SELECT ... FOR UPDATE` in a fixed lock order (category -> series by code -> PAN).
-  This is the conventional system-of-record choice.
-- Why Redis here: (a) the problem is one hot counter; serial script execution removes lock waits,
-  deadlocks and retry loops entirely; (b) one round trip per application; (c) build sandbox has a
-  Redis server but no PostgreSQL server or driver, so only the Redis design could be load-tested
-  before submission.
-- Known cost: failover. Redis replication is asynchronous, so a promoted replica can miss
-  acknowledged writes. Mitigation in production: WAIT / WAITAOF before acknowledging, or keep
-  Redis as the admission gate and stream accepted applications into PostgreSQL as the ledger.
+## D2. One Redis primary; every state change is one Lua script
+Redis executes scripts one at a time on a single thread, so each script is a serializable
+transaction over everything it touches. Run with `appendonly yes`, `appendfsync always` and
+`maxmemory-policy noeviction`.
 
-## D3. The atomic decision (apply script), in order
-Go validates stateless input first (401, 404 issue, 422). Then one EVALSHA does:
-1. read client master (pan_ref, category) by token subject
-2. idempotency lookup `client|key`: same body hash -> replay; different -> idempotency_conflict
-3. issue status != open -> issue_closed
-4. per-PAN limit: open_amount[category|pan_ref] + amount > limit -> pan_limit_exceeded
-5. category: accepted + total > quota -> category_exhausted
-6. each series: accepted + units > cap -> series_exhausted (names the series)
-7. commit: seq = HINCRBY issue seq; category/series accepted += units; PAN open amount += amount;
-   write application hash; write idempotency record; bump metrics counter. All or nothing.
-- Only `accepted` is stored per category and series. `available = quota - accepted` is derived,
-  so "available + accepted == quota" cannot drift.
-- Partial fill rule: ALL-OR-NOTHING for the whole application.
-- No locks, so no lock order. (For Redis Cluster, all keys of one issue would share a hash tag.)
+Considered: PostgreSQL with a guarded update
+(`UPDATE ... SET accepted = accepted + n WHERE accepted + n <= quota`) or `SELECT ... FOR UPDATE`
+in a fixed lock order (category, then series by code, then PAN). That is the conventional choice
+for a system of record and would be equally correct.
 
-## D4. Idempotency
-- Record `issue:<id>:idem` field `<client_code>|<key>` -> `<body_hash>|<application_id>`, written
-  in the same script as the quota movement.
-- Body hash = SHA-256 of canonical lines (sorted by series). Ignored body fields are not hashed.
-- Scope: (issue, client code, key). Replay returns 200 + original body + `Idempotent-Replay: true`.
-- Declines are not recorded: a decline moves nothing, so re-evaluating a retried decline is safe.
-- Go generates the application id before calling the script. If a network retry of the same call
-  finds a record with its own id, it reports 201 (first response was lost), not a replay.
-- Lifetime: until 7 days after issue close (one EXPIRE on the hash at close).
+Why Redis here: the problem is one hot counter, and serial execution removes lock waits, lock
+ordering, deadlocks and retry loops altogether; one round trip decides an application. Also, the
+environment this was built in had a Redis server but no PostgreSQL server or driver, so only the
+Redis design could be load-tested before submission, and an untested datastore layer was not
+acceptable. Cost: failover (see WRITEUP.md).
 
-## D5. Withdraw and close
-- Withdraw script: application missing or owned by another client -> 404; issue not open ->
-  issue_closed; status already withdrawn -> already_withdrawn (409); else flip status, subtract
-  units from category and series accepted, subtract amount from PAN open amount.
-  One script, so 10 parallel withdraws give exactly one success, and units return exactly once.
-- Close script: set status=closed, closed_at=Redis TIME. Scripts are serial, so any apply or
-  withdraw either finished before close ran, or sees status=closed. Sequence numbers come from
-  the same script as the commit, so none is issued after close.
+## D3. Decide first, write last **(review)**
+Lua scripts have no rollback. If a script errored after its first write, "all or nothing" would
+be false. So every script reads and checks everything first and only then writes; nothing after
+the first write can fail a check.
 
-## D6. Identity
-- JWT HS256, sub = client code, exp 24h. PAN and category always come from the client master.
-- `client_code`, `pan`, `category` in the request body are ignored.
-- Client master is immutable: re-POST with same data is 200, different data is 409.
-- Admin endpoints: static ADMIN_KEY env, accepted as `X-Admin-Key` or `Authorization: Bearer`.
-- PAN never appears in URLs, logs or Redis key names (keys use HMAC(PAN) = pan_ref).
+Apply order: client master lookup → idempotency (replay or conflict) → issue open → per-PAN limit
+→ category quota → series caps → commit (sequence number, counters, application record,
+idempotency record, metrics counter).
 
-## D7. Metrics that survive restarts and multiple instances
-- Business counters (accepted, declined by reason, withdrawals) are incremented INSIDE the Lua
-  scripts in a Redis hash; gauges are read from the issue hash at scrape time.
-  So every instance reports the same global numbers and a restart loses nothing.
-- Only the latency histogram is in-process (per instance, sum across instances).
+Only `accepted` is stored per category and series; `available` is always computed as
+`quota - accepted`, so the two cannot drift apart.
 
-## D8. Decline HTTP mapping
-- 409 + `reason` for the five table reasons, plus `already_withdrawn` for the withdraw loser.
-- 422 malformed (missing key header, empty lines, units <= 0, unknown or duplicate series, below
-  min_units), 400 unparseable JSON, 401 bad token, 404 unknown issue/application, 503 datastore down.
+## D4. Partial fill: all-or-nothing
+Simplest rule to state and to prove, and it is the same rule the brief already demands for
+multi-series requests. A request larger than what remains is declined and the remainder stays
+available for a smaller request.
+
+## D5. Idempotency
+- Record: `issue:<id>:idem`, field `<client_code>|<key>`, written by the same script that moves
+  the quota. It stores the body hash and everything needed to rebuild the original response, so a
+  replay is one step with no second read **(review)**.
+- Body hash: SHA-256 of the lines sorted by series. Ignored body fields are not hashed.
+- Scope: issue + client code + key. Client codes cannot contain `|`, so fields cannot collide.
+- Declines are not recorded: they move nothing, so evaluating a retried decline again is safe.
+- Lifetime: while the issue is open, then 7 days after close.
+- Lost replies **(review)**: the service proposes the application id before calling the script.
+  If the script ran but its reply was lost, the automatic re-send finds its own id and reports
+  `201`, not a replay. Decline and replay counters use a one-shot marker so a re-sent script is
+  counted once. A test puts a reply-dropping proxy in front of Redis to prove this.
+
+## D6. Withdraw and close
+- Withdraw: unknown or foreign application → `404` (indistinguishable on purpose); issue not open
+  → `issue_closed`; already withdrawn → `already_withdrawn`; else one script flips the status and
+  gives back category units, series units and PAN amount, using the amounts stored on the
+  application. Ten parallel withdraws: exactly one success.
+- Close: one script sets `closed` and stamps `closed_at` from Redis `TIME`. Because scripts are
+  serial, any apply or withdraw either finished before it or sees `closed`. Sequence numbers and
+  commit times come from the same script as the commit, on the same clock, so neither can be
+  later than the close.
+- Close uses separate connections so it is not queued behind the applications it must cut off
+  **(review)**.
+
+## D7. Identity and PAN
+- HS256 token, subject = client code, 24h expiry, fixed header (the algorithm cannot be chosen
+  by the caller). Category and PAN reference always come from the client master.
+- The client master is immutable: the same client again is `200`, different data is `409`.
+- The PAN is never stored **(review)**. Redis holds `pan_ref = HMAC-SHA256(key, PAN)` and the
+  masked PAN. Two client codes with one PAN get the same `pan_ref`, which is all the limit needs.
+  The PAN is upper-cased and trimmed first so case cannot split a limit.
+
+## D8. Metrics that survive restarts and multiple instances
+Business counters are incremented inside the scripts and gauges are read from the issue record at
+scrape time (one `HGETALL` per issue, so each issue is one consistent snapshot). Every instance
+reports the same global values and a restart loses nothing. Only the latency histogram is
+in-process. Trade-off: these are global values, so across instances aggregate with `max`.
+
+## D9. Two connection pools **(review)**
+A stampede queues thousands of requests for the script pool (128 connections). Issue polls,
+`/readyz`, `/metrics` and close use a second pool (32) so they are answered promptly. Found by
+measuring: before the split, `/readyz` could exceed its 1 second deadline mid-burst.
+
+## D10. Failing closed
+If Redis cannot confirm a decision the answer is `503` and nothing is accepted in memory.
+After a network error the pool drops all idle connections and retries once on a fresh one
+(found in review: a Redis restart used to leave a tail of 503s). After a timeout it does not
+retry, because the first command may still be running.

@@ -1,0 +1,89 @@
+# Sample run: ./burst.sh http://127.0.0.1:8099 -clients 20000 -c 15000
+# Machine: 2 vCPU sandbox shared by the load generator, the service and Redis (appendfsync always).
+
+Target http://127.0.0.1:8099, run 263e0b
+Seeding 20008 clients and tokens ...
+  done in 2.7s
+
+Probes on issue i7f922f2f36 (Category IV quota 20000 units, S1 cap 2500)
+  [PASS] responses carry an X-Request-Id header
+  [PASS] identity is token-derived: spoofed client_code/pan/category in the body were ignored
+  [PASS] 50 parallel requests with one key: 1 created, 49 replays, 1 application
+  [PASS] same key, different body: 409 idempotency_conflict
+  [PASS] shared PAN: 10 of 40 Rs 1 lakh applications accepted (limit Rs 10 lakh), 30 pan_limit_exceeded
+  [PASS] withdrawing someone else's application: 404
+  [PASS] 10 parallel withdraws of one application: 1 success
+  [PASS] malformed input is 422 (4/4), missing token is 401
+
+Stampede 1: 20000 investors on issue i7f922f2f36, up to 15000 requests in flight ...
+
+Stampede 1 outcome (including probes)
+  requests 24093 in 3.44s (6995/s)   p50 1.1558s   p99 2.3365s   max 2.6497s
+  accepted (201)                589
+  idempotent replay (200)       251
+  declined category_exhausted   22931
+  declined idempotency_conflict       1
+  declined pan_limit_exceeded      30
+  declined series_exhausted     291
+  5xx                             0
+  transport errors                0
+  withdrawals (200)              19
+
+                  limit   accepted  available
+  category I       5000          0       5000
+  category II      5000          0       5000
+  category III    20000          0      20000
+  category IV     20000      19992          8
+  series S1        2500       2406         94
+  series S2       20000      11946       8054
+  series S3       20000       5640      14360
+
+  [PASS] zero 5xx and zero transport errors (0, 0)
+  [PASS] no over-allotment: Category IV accepted 19992 <= quota 20000
+  [PASS] available + accepted == quota for every category and series; series total == category total
+  [PASS] invariant held on every one of 172 polls during the burst
+  [PASS] units this tool saw accepted (net of withdrawals) 19992 == server accepted_units 19992
+  [PASS] per-series units this tool saw accepted == server per-series accepted_units
+  [PASS] sequence numbers are unique (589 issued, last 589)
+  [PASS] sequence order matches commit-time order (first come, first served)
+  [PASS] audit: units summed from application records == counters
+  [PASS] /metrics counters and gauges == what this tool observed and GET /issues/{id}
+  [PASS] no lost capacity: 0 units handed back by withdrawals were sold again; 8 left, below min_units 10
+  [PASS] S1 sold out under its cap while Category IV still had room (291 series_exhausted)
+
+Stampede 2: 20000 investors on issue i1d7a7bbd72, close fired once 30% of applications are answered ...
+
+Stampede 2 outcome
+  requests 20000 in 2.03s (9874/s)   p50 1.0786s   p99 1.1992s   max 1.4038s
+  accepted (201)               6810
+  idempotent replay (200)         0
+  declined issue_closed       13190
+  5xx                             0
+  transport errors                0
+  withdrawals (200)               0
+
+                  limit   accepted  available
+  category I       5000          0       5000
+  category II      5000          0       5000
+  category III    20000          0      20000
+  category IV   5000000     243251    4756749
+  series S1     5000000      51144    4948856
+  series S2     5000000     122566    4877434
+  series S3     5000000      69541    4930459
+
+  [PASS] zero 5xx and zero transport errors (0, 0)
+  [PASS] no over-allotment: Category IV accepted 243251 <= quota 5000000
+  [PASS] available + accepted == quota for every category and series; series total == category total
+  [PASS] invariant held on every one of 258 polls during the burst
+  [PASS] units this tool saw accepted (net of withdrawals) 243251 == server accepted_units 243251
+  [PASS] per-series units this tool saw accepted == server per-series accepted_units
+  [PASS] sequence numbers are unique (6810 issued, last 6810)
+  [PASS] sequence order matches commit-time order (first come, first served)
+  [PASS] audit: units summed from application records == counters
+  [PASS] /metrics counters and gauges == what this tool observed and GET /issues/{id}
+  [PASS] close landed mid-burst: 6810 accepted before it, 13190 declined issue_closed after it (66% declined)
+  [PASS] close is a hard line: no application committed and no sequence_no issued after close (last 6810)
+  [PASS] apply after close: 409 issue_closed
+  [PASS] withdraw after close: 409 issue_closed
+
+RESULT: PASS
