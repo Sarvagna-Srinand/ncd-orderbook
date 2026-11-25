@@ -1,0 +1,5 @@
+/bin/
+*.log
+.env
+*.rdb
+appendonlydir/
