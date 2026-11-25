@@ -32,9 +32,9 @@ import (
 var (
 	nClients    = flag.Int("clients", 20000, "Category IV investors in each stampede")
 	concurrency = flag.Int("c", 5000, "maximum requests in flight at once")
-	quotaIV     = flag.Int64("quota", 20000, "Category IV quota (units) of the sell-out issue")
+	quotaIV     = flag.Int64("quota", 0, "Category IV quota (units) of the sell-out issue; 0 = one unit per investor, minimum 2000")
 	seedConc    = flag.Int("seed-c", 200, "concurrency while seeding clients and tokens")
-	closeAt     = flag.Float64("close-at", 0.3, "close the second issue after this fraction of responses")
+	closeAt     = flag.Float64("close-at", 0.3, "close the second issue once this fraction of its applications is answered")
 	adminKey    = os.Getenv("ADMIN_KEY")
 	base        string
 	hc          *http.Client
@@ -42,6 +42,7 @@ var (
 )
 
 type resp struct {
+	reqID  string
 	status int
 	body   map[string]any
 	replay bool
@@ -69,7 +70,8 @@ func call(method, path string, hdr map[string]string, body any) resp {
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(res.Body)
-	out := resp{status: res.StatusCode, dur: time.Since(start), replay: res.Header.Get("Idempotent-Replay") == "true"}
+	out := resp{status: res.StatusCode, dur: time.Since(start), replay: res.Header.Get("Idempotent-Replay") == "true",
+		reqID: res.Header.Get("X-Request-Id")}
 	json.Unmarshal(raw, &out.body)
 	return out
 }
@@ -139,12 +141,11 @@ type tally struct {
 	seqs        map[int64]string // sequence_no -> created_at
 	dupSeq      bool
 	lat         []time.Duration
-	minDeclined int64 // smallest request declined as category_exhausted
 }
 
 func newTally() *tally {
 	return &tally{declined: map[string]int64{}, other: map[int]int64{}, series: map[string]int64{},
-		seqs: map[int64]string{}, minDeclined: 1 << 62}
+		seqs: map[int64]string{}}
 }
 
 func total(lines []line) (n int64) {
@@ -179,9 +180,6 @@ func (t *tally) add(r resp, lines []line) {
 		t.replays++
 	case r.status == 409:
 		t.declined[r.str("reason")]++
-		if r.str("reason") == "category_exhausted" {
-			t.minDeclined = min(t.minDeclined, total(lines))
-		}
 	default:
 		t.other[r.status]++
 	}
@@ -190,12 +188,20 @@ func (t *tally) add(r resp, lines []line) {
 func (t *tally) addWithdraw(r resp, lines []line) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if r.status == 200 {
+	switch {
+	case r.err != nil:
+		t.transport++
+		if t.firstErr == "" {
+			t.firstErr = r.err.Error()
+		}
+	case r.status == 200:
 		t.withdrawals++
 		t.units -= total(lines)
 		for _, l := range lines {
 			t.series[l.Series] -= l.Units
 		}
+	case r.status != 409:
+		t.other[r.status]++
 	}
 }
 
@@ -239,6 +245,9 @@ func (t *tally) print(title string, wall time.Duration) {
 	fmt.Printf("  transport errors          %7d\n", t.transport)
 	if t.firstErr != "" {
 		fmt.Printf("    first: %s\n", t.firstErr)
+		if strings.Contains(t.firstErr, "too many open files") {
+			fmt.Println("    hint: this machine's open-file limit is below -c; lower -c or raise `ulimit -n`")
+		}
 	}
 	fmt.Printf("  withdrawals (200)         %7d\n", t.withdrawals)
 }
@@ -286,20 +295,24 @@ func getIssue(id string) (issueState, bool) {
 }
 
 // poll checks the reconciliation invariant continuously while a burst runs.
+// A poll that fails or cannot be read counts as a violation too.
 func poll(issue string, stop <-chan struct{}, polls, violations *atomic.Int64) {
-	for {
-		select {
-		case <-stop:
-			return
-		default:
-		}
-		if st, ok := getIssue(issue); ok {
-			polls.Add(1)
-			if !st.consistent {
-				violations.Add(1)
+	for w := 0; w < 4; w++ {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				st, ok := getIssue(issue)
+				polls.Add(1)
+				if !ok || !st.consistent {
+					violations.Add(1)
+				}
+				time.Sleep(5 * time.Millisecond)
 			}
-		}
-		time.Sleep(10 * time.Millisecond)
+		}()
 	}
 }
 
@@ -388,7 +401,8 @@ func reconcile(issue string, t *tally, polls, violations int64) issueState {
 	check(a.status == 200 && a.body["reconciled"] == true, "audit: units summed from application records == counters")
 
 	m := scrape(issue)
-	mOK := m[`ncd_applications_accepted_total{category="IV"}`] == t.created &&
+	_, present := m[`ncd_applications_accepted_total{category="IV"}`]
+	mOK := present && len(m) >= 20 && m[`ncd_applications_accepted_total{category="IV"}`] == t.created &&
 		m[`ncd_applications_declined_total{reason="idempotent_replay"}`] == t.replays &&
 		m[`ncd_withdrawals_total{}`] == t.withdrawals &&
 		m[`ncd_units_available{category="IV"}`] == iv.available
@@ -414,7 +428,8 @@ func main() {
 		os.Exit(2)
 	}
 	hc = &http.Client{Timeout: 120 * time.Second, Transport: &http.Transport{
-		MaxIdleConns: *concurrency, MaxIdleConnsPerHost: *concurrency, IdleConnTimeout: 90 * time.Second}}
+		MaxIdleConns: *concurrency, MaxIdleConnsPerHost: *concurrency, MaxConnsPerHost: *concurrency,
+		IdleConnTimeout: 90 * time.Second}}
 	if r := call("GET", "/readyz", nil, nil); r.status != 200 {
 		fatal("%s/readyz is not ready: HTTP %d %v", base, r.status, r.err)
 	}
@@ -459,9 +474,13 @@ func main() {
 	fmt.Printf("  done in %.1fs\n", time.Since(seedStart).Seconds())
 
 	// ---- 2. probes on issue 1, before the stampede ----
-	issue1 := createIssue("BURST-"+run+"-SELLOUT", *quotaIV, 3000, 20000, 25000)
+	if *quotaIV == 0 {
+		*quotaIV = int64(max(2000, n)) // demand is roughly 35 units per investor, so this sells out
+	}
+	capS1 := *quotaIV / 8 // small enough that S1 sells out before the category does
+	issue1 := createIssue("BURST-"+run+"-SELLOUT", *quotaIV, capS1, *quotaIV, *quotaIV)
 	t1 := newTally()
-	fmt.Printf("\nProbes on issue %s (Category IV quota %d units, S1 cap 3000)\n", issue1, *quotaIV)
+	fmt.Printf("\nProbes on issue %s (Category IV quota %d units, S1 cap %d)\n", issue1, *quotaIV, capS1)
 	pShared1, pShared2, pIdem, pWd, pOther := invs[n], invs[n+1], invs[n+2], invs[n+3], invs[n+4]
 
 	// identity: a body naming someone else acts only as the token's client
@@ -469,6 +488,7 @@ func main() {
 		map[string]string{"Authorization": "Bearer " + pOther.token, "Idempotency-Key": "spoof"},
 		map[string]any{"client_code": pIdem.code, "pan": "ZZZZZ9999Z", "category": "I", "lines": []line{{"S2", 10}}})
 	t1.add(spoof, []line{{"S2", 10}})
+	check(spoof.reqID != "", "responses carry an X-Request-Id header")
 	check(spoof.status == 201 && spoof.str("client_code") == pOther.code && spoof.str("category") == "IV",
 		"identity is token-derived: spoofed client_code/pan/category in the body were ignored")
 
@@ -558,54 +578,78 @@ func main() {
 	}
 	stop := make(chan struct{})
 	var polls, violations atomic.Int64
-	go poll(issue1, stop, &polls, &violations)
+	poll(issue1, stop, &polls, &violations)
 	start := time.Now()
-	fanOut(n, *concurrency, func(i int) {
-		lines := plan(i)
-		key := "s1-" + strconv.Itoa(i)
-		copies := 1
+	// One job per HTTP request, so -c really is the cap on requests in flight.
+	// Every tenth investor is impatient and sends the same request three times.
+	var jobs []int
+	for i := 0; i < n; i++ {
+		jobs = append(jobs, i)
 		if i%10 == 0 {
-			copies = 3 // an impatient client retrying with the same key
+			jobs = append(jobs, i, i)
 		}
-		var wg sync.WaitGroup
-		for c := 0; c < copies; c++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				r := apply(issue1, invs[i], key, lines)
-				t1.add(r, lines)
-				if r.status == 201 && i%20 == 5 {
-					t1.addWithdraw(withdraw(r.str("application_id"), invs[i]), lines)
-				}
-			}()
+	}
+	fanOut(len(jobs), *concurrency, func(j int) {
+		i := jobs[j]
+		lines := plan(i)
+		r := apply(issue1, invs[i], "s1-"+strconv.Itoa(i), lines)
+		t1.add(r, lines)
+		if r.status == 201 && i%20 == 5 {
+			t1.addWithdraw(withdraw(r.str("application_id"), invs[i]), lines)
 		}
-		wg.Wait()
 	})
 	wall := time.Since(start)
 	close(stop)
+
+	// Withdrawals during the stampede hand units back after later applicants were
+	// already declined. Prove those units are really sellable again: one more
+	// investor asks for exactly what is left.
+	sweepOK, swept := true, int64(0)
+	if pre, ok := getIssue(issue1); ok && pre.cats["IV"].available >= 10 {
+		swept = min(pre.cats["IV"].available, 1000)
+		lines := []line{{"S2", swept}}
+		r := apply(issue1, invs[n+5], "sweep", lines)
+		t1.add(r, lines)
+		sweepOK = r.status == 201
+	}
 	t1.print("Stampede 1 outcome (including probes)", wall)
 	st1 := reconcile(issue1, t1, polls.Load(), violations.Load())
 	iv := st1.cats["IV"]
-	check(t1.declined["category_exhausted"] > 0 && iv.available < t1.minDeclined,
-		"all-or-nothing leaves no usable capacity: %d units left, smallest category_exhausted request was %d", iv.available, t1.minDeclined)
-	check(t1.declined["series_exhausted"] > 0, "S1 sold out under its cap while Category IV still had room (%d series_exhausted)", t1.declined["series_exhausted"])
+	if t1.declined["category_exhausted"] == 0 {
+		// Not a service fault: this run did not create enough demand.
+		check(false, "Category IV did not sell out (%d units left): raise -clients or lower -quota", iv.available)
+	} else {
+		check(sweepOK && iv.available < 10,
+			"no lost capacity: %d units handed back by withdrawals were sold again; %d left, below min_units 10", swept, iv.available)
+		if t1.declined["series_exhausted"] > 0 {
+			check(st1.sers["S1"].accepted <= st1.sers["S1"].limit, "S1 sold out under its cap while Category IV still had room (%d series_exhausted)", t1.declined["series_exhausted"])
+		} else {
+			fmt.Println("  [NOTE] S1 did not reach its cap in this run; use more -clients to exercise series_exhausted")
+		}
+	}
 
 	// ---- 4. stampede on a second issue, closed mid-burst ----
 	issue2 := createIssue("BURST-"+run+"-CLOSE", 5_000_000, 5_000_000, 5_000_000, 5_000_000)
-	fmt.Printf("\nStampede 2: %d investors on issue %s, closed after %.0f%% of responses ...\n", n, issue2, *closeAt*100)
+	fmt.Printf("\nStampede 2: %d investors on issue %s, close fired once %.0f%% of applications are answered ...\n", n, issue2, *closeAt*100)
 	t2 := newTally()
 	stop2 := make(chan struct{})
-	var polls2, violations2, done atomic.Int64
+	var polls2, violations2, answered atomic.Int64
+	var lastApp2 atomic.Value
 	var closeResp resp
 	var closeOnce sync.Once
 	var closeWG sync.WaitGroup
-	go poll(issue2, stop2, &polls2, &violations2)
+	poll(issue2, stop2, &polls2, &violations2)
 	start = time.Now()
 	fanOut(n, *concurrency, func(i int) {
 		lines := plan(i)
 		r := apply(issue2, invs[i], "s2-"+strconv.Itoa(i), lines)
 		t2.add(r, lines)
-		if float64(done.Add(1)) >= *closeAt*float64(n) {
+		if r.status == 201 {
+			lastApp2.Store([2]string{r.str("application_id"), strconv.Itoa(i)})
+		}
+		// Close is fired once this fraction of applications has been answered,
+		// so it races everything still in flight or queued behind it.
+		if float64(answered.Add(1)) >= *closeAt*float64(n) {
 			closeOnce.Do(func() {
 				closeWG.Add(1)
 				go func() {
@@ -628,10 +672,16 @@ func main() {
 		}
 	}
 	check(closeResp.status == 200 && t2.created > 0 && t2.declined["issue_closed"] > 0,
-		"close landed mid-burst: %d accepted before it, %d declined issue_closed after it", t2.created, t2.declined["issue_closed"])
+		"close landed mid-burst: %d accepted before it, %d declined issue_closed after it (%.0f%% declined)",
+		t2.created, t2.declined["issue_closed"], 100*float64(t2.declined["issue_closed"])/float64(max(1, n)))
 	check(late == 0, "close is a hard line: no application committed and no sequence_no issued after close (last %d)", closeSeq)
 	after := apply(issue2, invs[0], "after-close", []line{{"S2", 10}})
 	check(after.status == 409 && after.str("reason") == "issue_closed", "apply after close: 409 issue_closed")
+	if la, ok := lastApp2.Load().([2]string); ok {
+		idx, _ := strconv.Atoi(la[1])
+		wd := withdraw(la[0], invs[idx])
+		check(wd.status == 409 && wd.str("reason") == "issue_closed", "withdraw after close: 409 issue_closed")
+	}
 
 	if failed.Load() {
 		fmt.Println("\nRESULT: FAIL")

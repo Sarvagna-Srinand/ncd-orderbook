@@ -1,0 +1,23 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: go vet ./...
+      - run: go test ./... -count=1 -race
+        env:
+          REDIS_TEST_URL: redis://localhost:6379
+      - name: clean checkout builds and passes its own burst
+        run: |
+          docker compose up --build -d
+          for i in $(seq 1 30); do curl -fs localhost:8080/readyz && break; sleep 1; done
+          ADMIN_KEY=dev-admin-key ./burst.sh http://localhost:8080 -clients 5000 -c 2000

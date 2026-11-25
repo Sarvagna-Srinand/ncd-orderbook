@@ -24,12 +24,32 @@ func env(key, def string) string {
 	return def
 }
 
+// healthcheck lets the container check itself without curl in the image:
+// `server -healthcheck` exits 0 when /healthz answers 200.
+func healthcheck() {
+	c := &http.Client{Timeout: 2 * time.Second}
+	res, err := c.Get("http://127.0.0.1:" + env("PORT", "8080") + "/healthz")
+	if err != nil || res.StatusCode != http.StatusOK {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		healthcheck()
+	}
 	level := slog.LevelInfo
 	if env("LOG_LEVEL", "info") == "debug" {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { // timestamps in UTC wherever this runs
+			if a.Key == slog.TimeKey {
+				a.Value = slog.TimeValue(a.Value.Time().UTC())
+			}
+			return a
+		}}))
 
 	adminKey, jwtSecret := os.Getenv("ADMIN_KEY"), os.Getenv("JWT_SECRET")
 	if adminKey == "" || len(jwtSecret) < 16 {

@@ -75,10 +75,9 @@ func ParseURL(raw string) (Options, error) {
 }
 
 type conn struct {
-	c  net.Conn
-	r  *bufio.Reader
-	w  *bufio.Writer
-	re bool // reused at least once
+	c net.Conn
+	r *bufio.Reader
+	w *bufio.Writer
 }
 
 // Pool is a bounded pool of connections. At most PoolSize commands are in
@@ -188,9 +187,11 @@ func (p *Pool) Pipeline(ctx context.Context, cmds [][]any) ([]any, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		var c *conn
-		select {
-		case c = <-p.idle:
-		default:
+		if attempt == 0 {
+			select {
+			case c = <-p.idle:
+			default:
+			}
 		}
 		if c == nil {
 			var err error
@@ -200,7 +201,6 @@ func (p *Pool) Pipeline(ctx context.Context, cmds [][]any) ([]any, error) {
 		}
 		out, err := c.roundTrip(cmds, p.o.IOTimeout)
 		if err == nil {
-			c.re = true
 			select {
 			case p.idle <- c:
 			default:
@@ -208,11 +208,13 @@ func (p *Pool) Pipeline(ctx context.Context, cmds [][]any) ([]any, error) {
 			}
 			return out, nil
 		}
+		// A connection that failed mid-conversation is never reused: its stream
+		// may hold half a reply. If one pooled connection is dead (Redis
+		// restarted), the others almost certainly are too, so drop them all and
+		// make the single retry on a freshly dialled connection.
 		c.c.Close()
+		p.Close()
 		lastErr = err
-		if ctx.Err() != nil {
-			break
-		}
 	}
 	return nil, lastErr
 }
@@ -229,6 +231,7 @@ func (p *Pool) Do(ctx context.Context, args ...any) (any, error) {
 	return out[0], nil
 }
 
+// Close drops every idle connection. The pool stays usable: it dials again on demand.
 func (p *Pool) Close() {
 	for {
 		select {

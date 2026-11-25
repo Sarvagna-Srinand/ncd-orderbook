@@ -73,17 +73,21 @@ func New(rdb, aux *resp.Pool) *Store { return &Store{rdb: rdb, aux: aux} }
 // eval runs a script by SHA and falls back to sending the source when Redis
 // does not have it cached (first use, or after a Redis restart).
 func (s *Store) eval(ctx context.Context, sc script, keys []string, args ...any) ([]string, error) {
+	return s.evalOn(ctx, s.rdb, sc, keys, args...)
+}
+
+func (s *Store) evalOn(ctx context.Context, pool *resp.Pool, sc script, keys []string, args ...any) ([]string, error) {
 	cmd := make([]any, 0, 3+len(keys)+len(args))
 	cmd = append(cmd, "EVALSHA", sc.sha, len(keys))
 	for _, k := range keys {
 		cmd = append(cmd, k)
 	}
 	cmd = append(cmd, args...)
-	v, err := s.rdb.Do(ctx, cmd...)
+	v, err := pool.Do(ctx, cmd...)
 	var re resp.Error
 	if errors.As(err, &re) && strings.HasPrefix(string(re), "NOSCRIPT") {
 		cmd[0], cmd[1] = "EVAL", sc.src
-		v, err = s.rdb.Do(ctx, cmd...)
+		v, err = pool.Do(ctx, cmd...)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -365,7 +369,9 @@ func (s *Store) RecentIssues(ctx context.Context, limit int) ([]*IssueState, err
 }
 
 func (s *Store) CloseIssue(ctx context.Context, id string) (*IssueState, error) {
-	r, err := s.eval(ctx, closeScript, []string{issueKey(id), idemKey(id)}, int64(IdempotencyTTLAfterClose/time.Second))
+	// Close goes through the aux pool so the admin's close is not stuck in the
+	// queue behind the very applications it is meant to cut off.
+	r, err := s.evalOn(ctx, s.aux, closeScript, []string{issueKey(id), idemKey(id)}, int64(IdempotencyTTLAfterClose/time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -435,10 +441,11 @@ func SplitAppID(appID string) (issueID string, ok bool) {
 }
 
 type ApplyOutcome struct {
-	Kind   string // accepted | replay | declined | no_client | no_issue
-	Reason string
-	Series []string // for series_exhausted
-	App    *Application
+	Kind     string // accepted | replay | declined | no_client | no_issue
+	Reason   string
+	Category string   // set for declines
+	Series   []string // for series_exhausted
+	App      *Application
 }
 
 // Apply runs the atomic allotment decision. appID is this request's proposed
@@ -474,7 +481,7 @@ func (s *Store) Apply(ctx context.Context, issueID, clientCode, idemKeyHdr, appI
 		}
 		return &ApplyOutcome{Kind: kind, App: app}, nil
 	case "declined":
-		o := &ApplyOutcome{Kind: "declined", Reason: r[1]}
+		o := &ApplyOutcome{Kind: "declined", Reason: r[1], Category: r[3]}
 		if r[1] == "series_exhausted" && r[2] != "" {
 			o.Series = strings.Split(r[2], ",")
 		}

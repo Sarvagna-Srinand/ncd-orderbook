@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -90,10 +89,12 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "unknown client_code")
 		return
 	}
+	tok := s.Signer.Issue(b.ClientCode, time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":      s.Signer.Issue(b.ClientCode, time.Now()),
-		"token_type": "Bearer",
-		"expires_in": int64(s.Signer.TTL() / time.Second),
+		"token":        tok,
+		"access_token": tok, // same value, for clients that expect the OAuth field name
+		"token_type":   "Bearer",
+		"expires_in":   int64(s.Signer.TTL() / time.Second),
 	})
 }
 
@@ -210,10 +211,22 @@ func (s *Server) closeIssue(w http.ResponseWriter, r *http.Request) {
 
 // ---------- apply ----------
 
+// wholeNumber accepts only a bare JSON integer: not "30", 30.5 or 3e1.
+type wholeNumber int64
+
+func (n *wholeNumber) UnmarshalJSON(b []byte) error {
+	v, err := strconv.ParseInt(string(b), 10, 64)
+	if err != nil {
+		return errors.New("not a whole number")
+	}
+	*n = wholeNumber(v)
+	return nil
+}
+
 type applyBody struct {
 	Lines []struct {
 		Series string      `json:"series"`
-		Units  json.Number `json:"units"`
+		Units  wholeNumber `json:"units"`
 	} `json:"lines"`
 	// client_code, pan and category in the body are ignored on purpose:
 	// identity comes from the token and the client master only.
@@ -249,9 +262,9 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	var total int64
 	for i, l := range b.Lines {
-		units, err := strconv.ParseInt(l.Units.String(), 10, 64)
+		units := int64(l.Units)
 		switch {
-		case err != nil || units <= 0 || units > maxLineUnits:
+		case units <= 0 || units > maxLineUnits:
 			unprocessable(w, r, "units must be a positive whole number")
 			return
 		case !cfg.HasSeries(l.Series):
@@ -289,11 +302,13 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 		ri.set("outcome", "idempotent_replay")
 		ri.set("application_id", out.App.ApplicationID)
 		ri.set("sequence_no", out.App.SequenceNo)
+		ri.set("category", out.App.Category)
 		w.Header().Set("Idempotent-Replay", "true")
 		writeJSON(w, http.StatusOK, out.App)
 	case "declined":
 		ri.set("outcome", "declined")
 		ri.set("reason", out.Reason)
+		ri.set("category", out.Category)
 		writeDecline(w, r, out.Reason, out.Series)
 	case "no_client":
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "token subject is not a known client")

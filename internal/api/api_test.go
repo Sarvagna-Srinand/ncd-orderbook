@@ -707,6 +707,27 @@ func TestSurvivesScriptCacheFlush(t *testing.T) {
 	}
 }
 
+// After Redis restarts, every pooled connection is dead. The first request
+// must recover on a fresh connection instead of failing once per dead one.
+func TestRecoversWhenPooledConnectionsDie(t *testing.T) {
+	e := newEnv(t)
+	iss := e.issue(20000, 15000, 20000, 25000)
+	toks := make([]string, 30)
+	parallel(30, func(i int) { _, toks[i] = e.client("IV", "") })
+	parallel(30, func(i int) { e.apply(iss, toks[i], "warm", line{"S1", 10}) }) // fill the pools
+	if _, err := e.pool.Do(context.Background(), "CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30; i++ {
+		if r := e.apply(iss, toks[i], "after-kill", line{"S1", 10}); r.status != 201 {
+			t.Fatalf("request %d after connections were killed: %d %v", i, r.status, r.body)
+		}
+	}
+	if r := e.call("GET", "/readyz", nil, nil); r.status != 200 {
+		t.Errorf("readyz after connections were killed: %d", r.status)
+	}
+}
+
 // With the datastore gone the service fails closed: not ready, nothing accepted.
 func TestFailsClosedWithoutDatastore(t *testing.T) {
 	l, _ := net.Listen("tcp", "127.0.0.1:0")

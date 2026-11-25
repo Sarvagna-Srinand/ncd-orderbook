@@ -1,0 +1,75 @@
+# `docker compose up` gives a working service on http://localhost:8080 with no
+# manual steps. The defaults below are for local use only: set ADMIN_KEY and
+# JWT_SECRET in the environment (or a .env file) for any real deployment.
+services:
+  redis:
+    image: redis:7.4-alpine
+    # appendfsync always : a write is on disk before Redis replies
+    # noeviction         : Redis must never silently drop application records
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always",
+              "--maxmemory-policy", "noeviction", "--save", ""]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    restart: unless-stopped
+
+  app:
+    build: .
+    environment:
+      PORT: "8080"
+      REDIS_URL: redis://redis:6379
+      ADMIN_KEY: ${ADMIN_KEY:-dev-admin-key}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/server", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    restart: unless-stopped
+
+  # Optional HTTPS front door for a VPS: `DOMAIN=ncd.example.com docker compose --profile tls up -d`
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "app:8080"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  # Optional: run the burst from inside the compose network, no Go needed.
+  #   docker compose --profile burst run --rm burst
+  burst:
+    build: .
+    profiles: ["burst"]
+    entrypoint: ["/burst"]
+    command: ["http://app:8080"]
+    environment:
+      ADMIN_KEY: ${ADMIN_KEY:-dev-admin-key}
+    depends_on:
+      app:
+        condition: service_healthy
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+
+volumes:
+  redis-data:
+  caddy-data:

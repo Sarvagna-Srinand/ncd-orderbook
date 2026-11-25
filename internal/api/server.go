@@ -64,8 +64,9 @@ func (s *Server) Handler() http.Handler {
 // reqInfo collects what the single log line for a request will say.
 // It must never hold a PAN, a token, or a request body.
 type reqInfo struct {
-	id    string
-	attrs []slog.Attr
+	id         string
+	attrs      []slog.Attr
+	hasOutcome bool
 }
 
 type ctxKey struct{}
@@ -78,7 +79,12 @@ func info(r *http.Request) *reqInfo {
 	return ri
 }
 
-func (ri *reqInfo) set(key string, value any) { ri.attrs = append(ri.attrs, slog.Any(key, value)) }
+func (ri *reqInfo) set(key string, value any) {
+	if key == "outcome" {
+		ri.hasOutcome = true
+	}
+	ri.attrs = append(ri.attrs, slog.Any(key, value))
+}
 
 type statusWriter struct {
 	http.ResponseWriter
@@ -139,6 +145,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		level := slog.LevelInfo
 		if route == "GET /healthz" || route == "GET /readyz" || route == "GET /metrics" {
 			level = slog.LevelDebug
+		}
+		// Every application and withdrawal is logged with an outcome, including
+		// the ones turned away before the allotment decision.
+		if !ri.hasOutcome && (route == "POST /issues/{id}/applications" || route == "POST /applications/{id}/withdraw") {
+			switch {
+			case sw.status >= 500:
+				ri.set("outcome", "error")
+			case sw.status == http.StatusUnauthorized:
+				ri.set("outcome", "unauthenticated")
+			default:
+				ri.set("outcome", "rejected_invalid")
+			}
 		}
 		attrs := append([]slog.Attr{
 			slog.String("request_id", ri.id), slog.String("instance", s.Instance),

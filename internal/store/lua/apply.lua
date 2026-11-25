@@ -30,7 +30,7 @@ if prev then
   local prev_app = string.sub(prev, sep + 1)
   if prev_hash ~= ARGV[3] then
     redis.call('HINCRBY', KEYS[2], 'm:dec:idempotency_conflict', 1)
-    return {'declined', 'idempotency_conflict', ''}
+    return {'declined', 'idempotency_conflict', '', cat}
   end
   if prev_app == ARGV[4] then
     -- Our own earlier attempt committed but its reply was lost on the wire.
@@ -62,7 +62,7 @@ end
 
 local function decline(reason, detail)
   redis.call('HINCRBY', KEYS[2], 'm:dec:' .. reason, 1)
-  return {'declined', reason, detail or ''}
+  return {'declined', reason, detail or '', cat}
 end
 
 -- 3. Checks, in a fixed order.
