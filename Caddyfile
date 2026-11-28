@@ -1,0 +1,16 @@
+# HTTPS front door for a VPS (compose profile "tls"). DOMAIN comes from .env.
+#
+# Caddy keeps only 32 idle connections to the app by default. Under a burst it
+# then opens and closes thousands of them, runs out of local ports ("cannot
+# assign requested address") and answers 502 although the app is healthy.
+# Measured at 25,000 investors: 10,011 502s from Caddy, zero 5xx from the app.
+# Keeping a large pool of reused connections removes that.
+{$DOMAIN:localhost} {
+	reverse_proxy app:8080 {
+		transport http {
+			keepalive 90s
+			keepalive_idle_conns 4096
+			keepalive_idle_conns_per_host 4096
+		}
+	}
+}

@@ -45,11 +45,15 @@ services:
   caddy:
     image: caddy:2-alpine
     profiles: ["tls"]
-    command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "app:8080"]
+    # Caddyfile, not `caddy reverse-proxy`: the burst needs a larger upstream
+    # connection pool than the one-line command allows (see the Caddyfile).
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
     ports:
       - "80:80"
       - "443:443"
     volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
     depends_on:
       - app
