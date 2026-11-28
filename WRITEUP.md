@@ -87,7 +87,9 @@ Docker setup, burst and race tests for the first time on Windows and fixed two r
 `burst.sh` failing under Git Bash, and the HTTPS proxy answering 502 under load while the
 service had none. It deployed to Google Cloud and ran the 25,000-investor burst against the live
 URL. It also caught its own mistake: a cold-start check passed before the VM had actually
-rebooted, so it re-checked until it had. Every commit carries a `Co-Authored-By: Claude` trailer.
+rebooted, so it re-checked until it had. I then ran the 25,000-investor burst against the live
+URL myself (RESULT: PASS) and recorded the live logs under load; a scan of those logs found no
+PAN, token or admin key. Every commit carries a `Co-Authored-By: Claude` trailer.
 
 ## What I'd do next
 1. PostgreSQL ledger behind the Redis gate, fed by the outbox stream; then the exchange uploader.
