@@ -44,32 +44,28 @@ cannot exceed the quota.
 ## Hot-row throughput
 The ceiling is one Redis thread executing scripts, plus one disk sync per batch: with
 `appendfsync always` Redis syncs once per event-loop turn, shared by all connections served in
-that turn. Measured on the live deployment (2 vCPU, 8 GB), load sent over the internet from
-another machine: 25,000 investors (30,093 requests with retries), 5,000 in flight, about 3,000
-requests per second, p99 2.0 s, zero 5xx. Both cores were at 95-100% throughout, shared by the
-service and Redis, so the limit was CPU on that box, not the counter. Through the HTTPS proxy
-the same burst also had zero 5xx but ran at about 1,000 per second (p99 14.6 s), since TLS uses
-the same two cores; on a 14-core machine the direct path reached 8,000 per second. To raise it without giving up correctness: more service instances (they share no
-state), and one Redis per issue or group of issues, since issues never share keys. I would not
-split a single category counter across shards; that trades away the exact FCFS order.
+that turn. Live (2 vCPU, burst over the internet): 25,000 investors, 30,093 requests, 5,000 in
+flight, about 3,000 requests/s, p99 2.0 s, zero 5xx, both cores at 95-100%. So the limit was CPU
+on the box, not the counter. Through the HTTPS proxy: zero 5xx, about 1,000/s, p99 14.6 s, as
+TLS shares those cores. To raise it without giving up correctness: more service instances (they
+share no state), and one Redis per issue or group of issues, since issues never share keys. I
+would not split one category counter across shards; that trades away exact FCFS order.
 
 ## Downstream failure (design only)
-Accepting and uploading to the exchange must not be one step, or an exchange outage would stop
-the book. On accept, the script would also append the application to a Redis stream (same atomic
-step: a transactional outbox). An uploader reads the stream, sends each bid with the application
-id as the exchange's idempotency reference, and acknowledges only on success, retrying with
-backoff. Applications show `upload_status` (pending, confirmed, rejected). If the exchange
-rejects a bid for good, a compensating withdrawal returns the units and the investor is told.
-Before close-of-day, a reconciliation compares accepted applications with exchange confirmations.
+Accepting and uploading must not be one step, or an exchange outage would stop the book. On
+accept, the script would also append the application to a Redis stream in the same atomic step
+(a transactional outbox). An uploader sends each bid with the application id as the exchange's
+idempotency reference and acknowledges only on success, retrying with backoff. Applications show
+`upload_status` (pending, confirmed, rejected). A final rejection triggers a compensating
+withdrawal and tells the investor. A daily reconciliation compares accepts with confirmations.
 
 ## Consistency vs availability
 Consistency wins. If Redis is unreachable the service answers `503`, `/readyz` goes red, and
-nothing is accepted in memory. With `appendfsync always` an acknowledged application is on disk
-before the client hears back. The weak point is failover: Redis replication is asynchronous, so a
-replica promoted automatically could miss acknowledged applications and re-sell their units. So:
-single primary, no automatic promotion; in production either require `WAITAOF` (Redis 7.2+)
-before acknowledging, or keep Redis as the admission gate and make PostgreSQL the ledger. A
-client that got a timeout retries with the same key and learns what happened.
+nothing is accepted in memory; with `appendfsync always` an acknowledged application is on disk
+first. The weak point is failover: replication is asynchronous, so an auto-promoted replica could
+miss acknowledged applications and re-sell their units. So: one primary, no automatic promotion;
+in production require `WAITAOF` (Redis 7.2+) before acknowledging, or make PostgreSQL the ledger
+behind the Redis gate. A client that timed out retries with the same key and learns the outcome.
 
 ## What would page me at 10:02
 - Any 5xx on the application route, or `ncd_datastore_up == 0` / `/readyz` failing.
@@ -79,13 +75,19 @@ client that got a timeout retries with the same key and learns what happened.
 - Not a page: a spike in `category_exhausted`. That is the system working.
 
 ## AI usage
-> **To be completed by me before submission; this must be my own honest account.**
-> Facts so far: the design, code, tests, burst tool and this draft were produced with Claude
-> (Anthropic) in one working session, on my direction to build the assignment end to end. Two
-> separate Claude reviewer agents challenged the design and then the code; their findings that
-> changed the result are marked "(review)" in `docs/DECISIONS.md`. Every commit carries a
-> `Co-Authored-By: Claude` trailer.
-> Still to add: which decisions I made or overrode myself, and what I verified by hand.
+I built this with Claude (Anthropic) as the main tool. I gave it the brief and directed the work
+end to end; it wrote the design, code, tests, burst tool and the first draft of this write-up.
+My decisions: Redis rather than PostgreSQL for the hot counter, all-or-nothing partial fill, and
+Go with the standard library only. Two separate Claude reviewer agents challenged the design and
+then the code; findings that changed the result are marked "(review)" in `docs/DECISIONS.md`.
+I read the Lua scripts myself.
+
+Shipping was a second session, with a friend helping on setup and on his laptop. Claude ran the
+Docker setup, burst and race tests for the first time on Windows and fixed two real problems:
+`burst.sh` failing under Git Bash, and the HTTPS proxy answering 502 under load while the
+service had none. It deployed to Google Cloud and ran the 25,000-investor burst against the live
+URL. It also caught its own mistake: a cold-start check passed before the VM had actually
+rebooted, so it re-checked until it had. Every commit carries a `Co-Authored-By: Claude` trailer.
 
 ## What I'd do next
 1. PostgreSQL ledger behind the Redis gate, fed by the outbox stream; then the exchange uploader.
