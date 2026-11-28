@@ -42,6 +42,9 @@ ADMIN_KEY=dev-admin-key ./burst.sh http://localhost:8080
 # or, without Go installed: docker compose --profile burst run --rm burst
 ```
 
+On Windows, run `burst.sh` from Git Bash, or use the compose line above from PowerShell (flags
+go after `burst`, e.g. `... run --rm burst -clients 25000 -close-at 0.7 http://app:8080`).
+
 It seeds 20,000 Category IV clients and tokens, then:
 
 1. **Probes** on a fresh issue: body spoofing, 50 parallel requests with one key, same key with a
@@ -146,6 +149,8 @@ See [docs/DEPLOY.md](docs/DEPLOY.md).
 - One Redis primary, no automatic failover (see WRITEUP.md, "Consistency vs availability").
 - The PAN is never stored: Redis holds a keyed hash of it and the masked form. A system that
   must send the PAN onward (the exchange upload) would read it from the KYC master instead.
-- Docker files and the CI workflow were written without a Docker daemon available; the Go code,
-  tests and burst were run for real. Run `docker compose up --build` once before relying on them.
+- The CI workflow (`.github/workflows/ci.yml`) has not been run yet. The Docker files have: on
+  Windows 11 with Docker Desktop 4.100.1, a clean clone came up with `docker compose up --build`,
+  the burst passed at 20,000 and at 25,000 investors (close at 70%), and `go test ./... -race`
+  passed against Redis 7.4 in a container.
 - No UPI mandate hold and no proportionate allotment (the brief's stretch goals).
