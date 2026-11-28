@@ -44,10 +44,12 @@ cannot exceed the quota.
 ## Hot-row throughput
 The ceiling is one Redis thread executing scripts, plus one disk sync per batch: with
 `appendfsync always` Redis syncs once per event-loop turn, shared by all connections served in
-that turn. Measured: 20,000 investors (24,093 requests with retries) with 15,000 in flight
-finished in about 3.4 s, roughly 7,000 to 10,000 requests per second, zero 5xx, on a 2-vCPU
-machine that also ran the load generator. There the limit was HTTP handling in the service, not
-the counter. To raise it without giving up correctness: more service instances (they share no
+that turn. Measured on the live deployment (2 vCPU, 8 GB), load sent over the internet from
+another machine: 25,000 investors (30,093 requests with retries), 5,000 in flight, about 3,000
+requests per second, p99 2.0 s, zero 5xx. Both cores were at 95-100% throughout, shared by the
+service and Redis, so the limit was CPU on that box, not the counter. Through the HTTPS proxy
+the same burst also had zero 5xx but ran at about 1,000 per second (p99 14.6 s), since TLS uses
+the same two cores; on a 14-core machine the direct path reached 8,000 per second. To raise it without giving up correctness: more service instances (they share no
 state), and one Redis per issue or group of issues, since issues never share keys. I would not
 split a single category counter across shards; that trades away the exact FCFS order.
 
